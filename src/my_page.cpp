@@ -13,8 +13,12 @@
 
 #include "my_page.h"
 
-#if defined(LMP_INTEL) && !defined(LAMMPS_MEMALIGN) && !defined(_WIN32)
+#if defined(LMP_INTEL) && !defined(LAMMPS_MEMALIGN)
 #define LAMMPS_MEMALIGN 64
+#endif
+
+#if defined(_WIN32)
+#include <malloc.h>
 #endif
 
 using namespace LAMMPS_NS;
@@ -154,7 +158,10 @@ template <class T> void MyPage<T>::allocate()
   }
 
   for (int i = npage - pagedelta; i < npage; i++) {
-#if defined(LAMMPS_MEMALIGN)
+#if defined(LAMMPS_MEMALIGN) && defined(_WIN32)
+    pages[i] = (T *) _aligned_malloc(pagesize * sizeof(T), LAMMPS_MEMALIGN);
+    if (!pages[i]) errorflag = 2;
+#elif defined(LAMMPS_MEMALIGN)
     void *ptr;
     if (posix_memalign(&ptr, LAMMPS_MEMALIGN, pagesize * sizeof(T))) errorflag = 2;
     pages[i] = (T *) ptr;
@@ -170,7 +177,11 @@ template <class T> void MyPage<T>::allocate()
 template <class T> void MyPage<T>::deallocate()
 {
   reset();
+#if defined(LAMMPS_MEMALIGN) && defined(_WIN32)
+  for (int i = 0; i < npage; i++) _aligned_free(pages[i]);
+#else
   for (int i = 0; i < npage; i++) free(pages[i]);
+#endif
   free(pages);
   pages = nullptr;
   npage = 0;

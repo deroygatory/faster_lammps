@@ -29,8 +29,13 @@
 #endif
 #endif
 
-#if defined(LMP_INTEL) && !defined(LAMMPS_MEMALIGN) && !defined(_WIN32)
+#if defined(LMP_INTEL) && !defined(LAMMPS_MEMALIGN)
 #define LAMMPS_MEMALIGN 64
+#endif
+
+#if defined(_WIN32) && defined(LAMMPS_MEMALIGN) && !defined(LMP_USE_TBB_ALLOCATOR)
+#define LMP_USE_WIN_ALIGNED
+#include <malloc.h>
 #endif
 
 using namespace LAMMPS_NS;
@@ -52,6 +57,8 @@ void *Memory::smalloc(bigint nbytes, const char *name)
 
 #if defined(LMP_USE_TBB_ALLOCATOR)
   ptr = scalable_aligned_malloc(nbytes, LAMMPS_MEMALIGN);
+#elif defined(LMP_USE_WIN_ALIGNED)
+  ptr = _aligned_malloc(nbytes, LAMMPS_MEMALIGN);
 #else
   int retval = posix_memalign(&ptr, LAMMPS_MEMALIGN, nbytes);
   if (retval) ptr = nullptr;
@@ -78,6 +85,8 @@ void *Memory::srealloc(void *ptr, bigint nbytes, const char *name)
 
 #if defined(LMP_USE_TBB_ALLOCATOR)
   ptr = scalable_aligned_realloc(ptr, nbytes, LAMMPS_MEMALIGN);
+#elif defined(LMP_USE_WIN_ALIGNED)
+  ptr = _aligned_realloc(ptr, nbytes, LAMMPS_MEMALIGN);
 #elif defined(LMP_INTEL_NO_TBB) && defined(LAMMPS_MEMALIGN) && defined(__INTEL_LLVM_COMPILER)
 
   ptr = realloc(ptr, nbytes);
@@ -87,8 +96,6 @@ void *Memory::srealloc(void *ptr, bigint nbytes, const char *name)
     ptr = smalloc(nbytes, name);
 #if defined(__APPLE__)
     memcpy(ptr, optr, MIN(nbytes, malloc_size(optr)));
-#elif defined(_WIN32) || defined(__MINGW32__)
-    memcpy(ptr, optr, MIN(nbytes, _msize(optr)));
 #else
     memcpy(ptr, optr, MIN(nbytes, malloc_usable_size(optr)));
 #endif
@@ -112,6 +119,8 @@ void Memory::sfree(void *ptr)
   if (ptr == nullptr) return;
 #if defined(LMP_USE_TBB_ALLOCATOR)
   scalable_aligned_free(ptr);
+#elif defined(LMP_USE_WIN_ALIGNED)
+  _aligned_free(ptr);
 #else
   free(ptr);
 #endif
