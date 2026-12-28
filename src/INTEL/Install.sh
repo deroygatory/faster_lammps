@@ -40,6 +40,7 @@ done
 
 # step 2: handle cases and tasks not handled in step 1.
 
+action intel_gnu_avx512.h
 action intel_preprocess.h
 action intel_buffers.h
 action intel_buffers.cpp

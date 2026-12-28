@@ -25,6 +25,7 @@ PairStyle(lj/charmm/coul/long/intel,PairLJCharmmCoulLongIntel);
 #define LMP_PAIR_LJ_CHARMM_COUL_LONG_INTEL_H
 
 #include "fix_intel.h"
+#include "intel_gnu_avx512.h"
 #include "pair_lj_charmm_coul_long.h"
 
 namespace LAMMPS_NS {
@@ -45,6 +46,9 @@ class PairLJCharmmCoulLongIntel : public PairLJCharmmCoulLong {
  private:
   FixIntel *fix;
   int _lrt, _ccache_stride;
+#ifdef LMP_INTEL_GNU_AVX512
+  ip_gnu::EwaldPoly _ewald;
+#endif
 
   template <class flt_t> class ForceConst;
   template <class flt_t, class acc_t>

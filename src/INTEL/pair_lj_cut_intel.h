@@ -26,6 +26,7 @@ PairStyle(lj/cut/intel,PairLJCutIntel);
 #define LMP_PAIR_LJ_CUT_INTEL_H
 
 #include "fix_intel.h"
+#include "intel_gnu_avx512.h"
 #include "pair_lj_cut.h"
 
 namespace LAMMPS_NS {
@@ -41,6 +42,7 @@ class PairLJCutIntel : public PairLJCut {
  private:
   FixIntel *fix;
   int _onetype;
+  ip_gnu::ThreadChunks chunks;
 
   template <class flt_t> class ForceConst;
   template <class flt_t, class acc_t>

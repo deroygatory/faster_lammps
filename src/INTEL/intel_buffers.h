@@ -89,10 +89,13 @@ class IntelBuffers {
     free_list_ptrs();
   }
 
+  // nbors = average number of neighbors per atom to reserve, 0 = the maximum
   inline void grow_list(NeighList *list, const int nlocal, const int nthreads,
-                        const int three_body, const int pack_width=1) {
+                        const int three_body, const int pack_width=1,
+                        const int nbors=0) {
     grow_list_local(list, three_body);
-    grow_nbor_list(list, nlocal, nthreads, pack_width);
+    grow_nbor_list(list, nlocal, nthreads, pack_width,
+                   nbors ? nbors : get_max_nbors());
   }
 
   void free_list_local();
@@ -117,7 +120,7 @@ class IntelBuffers {
   #endif
 
   void free_ncache();
-  void grow_ncache(const int off_flag, const int nthreads);
+  void grow_ncache(const int off_flag, const int nthreads, const int natoms = 0);
   void grow_ncachetag(const int off_flag, const int nthreads);
   inline int ncache_stride() { return _ncache_stride; }
   inline flt_t * get_ncachex() { return _ncachex; }
@@ -135,11 +138,24 @@ class IntelBuffers {
 
   void free_nbor_list();
 
+  // every thread needs room for the neighbors of one more atom before the cutoff check
+  inline bigint list_size(const int nlocal, const int nthreads,
+                          const int pack_width) {
+    return (bigint)nlocal * (bigint)_list_nbors +
+      (bigint)(nthreads * 3 + pack_width - 1) * (bigint)get_max_nbors();
+  }
+
   inline void grow_nbor_list(NeighList *list, const int nlocal,
-                             const int nthreads, const int pack_width) {
-    if (nlocal > _list_alloc_atoms)
+                             const int nthreads, const int pack_width,
+                             const int nbors) {
+    _list_nbors = MAX(_list_nbors, nbors);
+    IP_PRE_edge_align(_list_nbors, sizeof(int));
+    if (list_size(nlocal, nthreads, pack_width) > _list_alloc_size)
       _grow_nbor_list(list, nlocal, nthreads, pack_width);
   }
+
+  // average number of neighbors per atom that fit into the list storage
+  inline int list_nbors() { return _list_nbors; }
 
   void set_ntypes(const int ntypes, const int use_ghost_cut = 1);
 
@@ -240,7 +256,8 @@ class IntelBuffers {
   vec3_acc_t * _f;
   int _torque_flag, _list_local_size;
 
-  int _list_alloc_atoms;
+  int _list_nbors;
+  bigint _list_alloc_size;
   int *_list_alloc, *_cnumneigh, *_atombin, *_binpacked;
 
   IntelNeighListPtrs *_neigh_list_ptrs;

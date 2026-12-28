@@ -29,6 +29,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 
 using namespace LAMMPS_NS;
 
@@ -211,6 +212,163 @@ void PairLJCharmmCoulLongIntel::eval(const int vflag,
       flt_t * _noalias const trsq = ccachew + toffs;
       int * _noalias const tj = ccachei + toffs;
       int * _noalias const tjtype = ccachej + toffs;
+
+      #ifdef LMP_INTEL_GNU_AVX512
+      if constexpr (std::is_same<flt_t,float>::value && std::is_same<acc_t,double>::value) {
+        if (!eatom) {
+          const __m512 one = _mm512_set1_ps(1.0f);
+          const __m512 rcutsq = _mm512_set1_ps(cut_coulsq);
+          const __m512 sp_coul = _mm512_broadcast_f32x4(_mm_loadu_ps(special_coul));
+          const __m512 sp_lj = _mm512_broadcast_f32x4(_mm_loadu_ps(special_lj));
+          const flt_t inv_range = (flt_t)1.0 / (cut_ljsq - cut_lj_innersq);
+
+          for (int ii = iifrom; ii < iito; ii += iip) {
+            const int i = ilist[ii];
+            const int * _noalias const jlist = firstneigh[i];
+            const int jnum = numneigh[i];
+            const float * _noalias const lji = &lj[x[i].w * ntypes].x;
+            const __m512 xtmp = _mm512_set1_ps(x[i].x);
+            const __m512 ytmp = _mm512_set1_ps(x[i].y);
+            const __m512 ztmp = _mm512_set1_ps(x[i].z);
+            const __m512 qtmp = _mm512_set1_ps(qqrd2e * q[i]);
+
+            // pack the neighbors inside the cutoff
+
+            int ej = 0;
+            for (int jj = 0; jj < jnum; jj += 16) {
+              const __mmask16 m = (1u << MIN(16, jnum - jj)) - 1;
+              const int *jblock = jlist + jj;
+              alignas(64) int jtail[16];
+              if (jnum - jj < 16) {
+                _mm512_store_si512(jtail, _mm512_maskz_loadu_epi32(m, jblock));
+                jblock = jtail;
+              }
+              __m512 delx, dely, delz, w;
+              ip_gnu::load_xyzw_list(&x[0].x, jblock, delx, dely, delz, w);
+              delx = _mm512_sub_ps(xtmp, delx);
+              dely = _mm512_sub_ps(ytmp, dely);
+              delz = _mm512_sub_ps(ztmp, delz);
+              const __m512 rsq = _mm512_fmadd_ps(delx, delx,
+                  _mm512_fmadd_ps(dely, dely, _mm512_mul_ps(delz, delz)));
+              const __mmask16 c = _mm512_mask_cmp_ps_mask(m, rsq, rcutsq, _CMP_LT_OQ);
+              _mm512_storeu_ps(tdelx + ej, _mm512_maskz_compress_ps(c, delx));
+              _mm512_storeu_ps(tdely + ej, _mm512_maskz_compress_ps(c, dely));
+              _mm512_storeu_ps(tdelz + ej, _mm512_maskz_compress_ps(c, delz));
+              _mm512_storeu_ps(trsq + ej, _mm512_maskz_compress_ps(c, rsq));
+              ip_gnu::append(tjtype, ej, c, _mm512_castps_si512(w));
+              ej = ip_gnu::append(tj, ej, c, _mm512_loadu_si512(jblock));
+            }
+
+            // fill the last vector with pairs that have no force
+
+            _mm512_storeu_ps(tdelx + ej, _mm512_setzero_ps());
+            _mm512_storeu_ps(tdely + ej, _mm512_setzero_ps());
+            _mm512_storeu_ps(tdelz + ej, _mm512_setzero_ps());
+            _mm512_storeu_ps(trsq + ej, rcutsq);
+            _mm512_storeu_si512(tjtype + ej, _mm512_set1_epi32(1));
+            _mm512_storeu_si512(tj + ej, _mm512_set1_epi32(i));
+
+            __m512 fxtmp, fytmp, fztmp, sevdwl, secoul, sv0, sv1, sv2, sv3, sv4, sv5;
+            fxtmp = fytmp = fztmp = sevdwl = secoul = _mm512_setzero_ps();
+            sv0 = sv1 = sv2 = sv3 = sv4 = sv5 = _mm512_setzero_ps();
+
+            for (int jj = 0; jj < ej; jj += 16) {
+              const __m512 rsq = _mm512_loadu_ps(trsq + jj);
+              const __m512i jsb = _mm512_loadu_si512(tj + jj);
+              const __m512i j = _mm512_and_si512(jsb, _mm512_set1_epi32(NEIGHMASK));
+              const __m512i sbindex = _mm512_srli_epi32(jsb, SBBITS);
+              const __m512i jtype = _mm512_loadu_si512(tjtype + jj);
+
+              // 1/r with one Newton step
+
+              const __m512 y = _mm512_rsqrt14_ps(rsq);
+              const __m512 rinv = _mm512_mul_ps(_mm512_mul_ps(y, _mm512_set1_ps(0.5f)),
+                  _mm512_fnmadd_ps(_mm512_mul_ps(rsq, y), y, _mm512_set1_ps(3.0f)));
+              const __m512 r2inv = _mm512_mul_ps(rinv, rinv);
+              const __m512 r6inv = _mm512_mul_ps(_mm512_mul_ps(r2inv, r2inv), r2inv);
+
+              const __m512 qq = _mm512_mul_ps(qtmp, _mm512_i32gather_ps(j, q, 4));
+              const __m512 prefactor = _mm512_mul_ps(rinv,
+                                                     _mm512_permutevar_ps(sp_coul, sbindex));
+              __m512 fewald, eewald;
+              _ewald.compute<EFLAG>(rsq, fewald, eewald);
+              const __m512 fcoul = _mm512_mul_ps(qq,
+                                                 _mm512_fmsub_ps(prefactor, r2inv, fewald));
+
+              // the switching function is 1 for w = 1 and 0 for w = 0
+
+              __m512 eps4, sigp6;
+              ip_gnu::load_pair(lji, jtype, eps4, sigp6);
+              const __m512 s6 = _mm512_mul_ps(r6inv, sigp6);
+              const __m512 pre_lj = _mm512_mul_ps(_mm512_mul_ps(eps4, s6),
+                                                  _mm512_permutevar_ps(sp_lj, sbindex));
+              const __m512 w = _mm512_max_ps(_mm512_setzero_ps(), _mm512_min_ps(one,
+                  _mm512_fnmadd_ps(rsq, _mm512_set1_ps(inv_range),
+                                   _mm512_set1_ps(cut_ljsq * inv_range))));
+              const __m512 wsq = _mm512_mul_ps(w, w);
+              const __m512 switch1 = _mm512_mul_ps(wsq,
+                  _mm512_fnmadd_ps(w, _mm512_set1_ps(2.0f), _mm512_set1_ps(3.0f)));
+              const __m512 switch2 = _mm512_mul_ps(_mm512_sub_ps(w, wsq),
+                  _mm512_mul_ps(rsq, _mm512_set1_ps(12.0f * inv_range)));
+              const __m512 philj = _mm512_sub_ps(s6, one);
+              const __m512 forcelj = _mm512_fmadd_ps(philj, switch2, _mm512_mul_ps(switch1,
+                  _mm512_fmsub_ps(s6, _mm512_set1_ps(12.0f), _mm512_set1_ps(6.0f))));
+
+              const __m512 fpair = _mm512_fmadd_ps(_mm512_mul_ps(pre_lj, forcelj), r2inv, fcoul);
+              const __m512 delx = _mm512_loadu_ps(tdelx + jj);
+              const __m512 dely = _mm512_loadu_ps(tdely + jj);
+              const __m512 delz = _mm512_loadu_ps(tdelz + jj);
+              const __m512 fpx = _mm512_mul_ps(delx, fpair);
+              const __m512 fpy = _mm512_mul_ps(dely, fpair);
+              const __m512 fpz = _mm512_mul_ps(delz, fpair);
+              fxtmp = _mm512_add_ps(fxtmp, fpx);
+              fytmp = _mm512_add_ps(fytmp, fpy);
+              fztmp = _mm512_add_ps(fztmp, fpz);
+              if (NEWTON_PAIR) {
+                ip_gnu::sub_force_list(&f[0].x, tj + jj, fpx, fpy, fpz);
+              } else if (vflag == VIRIAL_PAIR) {
+                sv0 = _mm512_fmadd_ps(delx, fpx, sv0);
+                sv1 = _mm512_fmadd_ps(dely, fpy, sv1);
+                sv2 = _mm512_fmadd_ps(delz, fpz, sv2);
+                sv3 = _mm512_fmadd_ps(delx, fpy, sv3);
+                sv4 = _mm512_fmadd_ps(delx, fpz, sv4);
+                sv5 = _mm512_fmadd_ps(dely, fpz, sv5);
+              }
+              if (EFLAG) {
+                const __mmask16 m = (1u << MIN(16, ej - jj)) - 1;
+                sevdwl = _mm512_mask_add_ps(sevdwl, m, sevdwl,
+                    _mm512_mul_ps(_mm512_mul_ps(pre_lj, philj), switch1));
+                secoul = _mm512_mask_add_ps(secoul, m, secoul,
+                                            _mm512_mul_ps(qq, _mm512_sub_ps(prefactor, eewald)));
+              }
+            }
+
+            if (NEWTON_PAIR) {
+              f[i].x += ip_gnu::sum(fxtmp);
+              f[i].y += ip_gnu::sum(fytmp);
+              f[i].z += ip_gnu::sum(fztmp);
+            } else {
+              f[i].x = ip_gnu::sum(fxtmp);
+              f[i].y = ip_gnu::sum(fytmp);
+              f[i].z = ip_gnu::sum(fztmp);
+              if (vflag == VIRIAL_PAIR) {
+                ov0 += ip_gnu::sum(sv0);
+                ov1 += ip_gnu::sum(sv1);
+                ov2 += ip_gnu::sum(sv2);
+                ov3 += ip_gnu::sum(sv3);
+                ov4 += ip_gnu::sum(sv4);
+                ov5 += ip_gnu::sum(sv5);
+              }
+            }
+            if (EFLAG) {
+              oevdwl += ip_gnu::sum(sevdwl);
+              oecoul += ip_gnu::sum(secoul);
+            }
+          }
+          iifrom = iito;
+        }
+      }
+      #endif
 
       for (int ii = iifrom; ii < iito; ii += iip) {
         const int i = ilist[ii];
@@ -511,6 +669,9 @@ void PairLJCharmmCoulLongIntel::pack_force_const(ForceConst<flt_t> &fc,
   cut_bothsq = MAX(cut_ljsq, cut_coulsq);
 
   fc.g_ewald = force->kspace->g_ewald;
+  #ifdef LMP_INTEL_GNU_AVX512
+  _ewald.setup(force->kspace->g_ewald, cut_coulsq);
+  #endif
   fc.tabinnersq = tabinnersq;
   fc.cut_coulsq = cut_coulsq;
   fc.cut_ljsq = cut_ljsq;

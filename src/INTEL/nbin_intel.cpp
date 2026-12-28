@@ -72,7 +72,8 @@ void NBinIntel::bin_atoms_setup(int nall)
 
     memory->create(bins,maxatom,"neigh:bins");
     memory->create(_atombin,maxatom,"neigh:bins");
-    memory->create(_binpacked,maxatom,"neigh:bins");
+    // the AVX-512 list build reads a full vector at the last atom
+    memory->create(_binpacked,maxatom+16,"neigh:bins");
 
     if (_precision_mode == FixIntel::PREC_MODE_MIXED)
       _fix->get_mixed_buffers()->set_bininfo(_atombin,_binpacked);

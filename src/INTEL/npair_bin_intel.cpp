@@ -62,7 +62,8 @@ hbni(NeighList *list, IntelBuffers<flt_t,acc_t> *buffers) {
 
 
 
-  buffers->grow_list(list, atom->nlocal, comm->nthreads, 0);
+  // start with little storage, bin_newton() enlarges it as needed
+  buffers->grow_list(list, atom->nlocal, comm->nthreads, 0, 1, 1);
 
   int need_ic = 0;
   if (atom->molecular != Atom::ATOMIC)
@@ -111,7 +112,8 @@ hbnti(NeighList *list, IntelBuffers<flt_t,acc_t> *buffers) {
 
 
 
-  buffers->grow_list(list, atom->nlocal, comm->nthreads, 0);
+  // start with little storage, bin_newton() enlarges it as needed
+  buffers->grow_list(list, atom->nlocal, comm->nthreads, 0, 1, 1);
 
   int need_ic = 0;
   if (atom->molecular != Atom::ATOMIC)
@@ -160,7 +162,8 @@ fbi(NeighList *list, IntelBuffers<flt_t,acc_t> *buffers) {
 
   buffers->grow_list(list, atom->nlocal, comm->nthreads,
                      _fix->three_body_neighbor(),
-                     _fix->nbor_pack_width());
+                     _fix->nbor_pack_width(),
+                     _fix->three_body_neighbor() ? 0 : 1);
 
   int need_ic = 0;
   if (atom->molecular != Atom::ATOMIC)

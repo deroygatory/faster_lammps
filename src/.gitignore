@@ -283,6 +283,7 @@
 
 /intel_buffers.cpp
 /intel_buffers.h
+/intel_gnu_avx512.h
 /intel_intrinsics.h
 /intel_intrinsics_airebo.h
 /intel_preprocess.h

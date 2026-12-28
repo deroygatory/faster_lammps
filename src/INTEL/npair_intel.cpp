@@ -24,7 +24,34 @@
 
 #include "omp_compat.h"
 
+#include <type_traits>
+
+#if defined(LMP_INTEL_GNU_AVX512) && !defined(LMP_INTEL_NBOR_COMPAT)
+#define LMP_NPAIR_GNU_AVX512
+#include "intel_gnu_avx512.h"
+#endif
+
 using namespace LAMMPS_NS;
+
+#ifdef LMP_NPAIR_GNU_AVX512
+
+// set the special bits of the atoms j whose tag is in the special list of atom i
+
+static inline __m512i set_special(__m512i j, const __m512i jtag, const tagint *special,
+                                  const int *nspecial)
+{
+  for (int s = 0; s < nspecial[2]; s++) {
+    const __mmask16 hit = _mm512_cmpeq_epi32_mask(jtag, _mm512_set1_epi32(special[s]));
+    if (hit) {
+      const int which = (s < nspecial[0]) ? 1 : ((s < nspecial[1]) ? 2 : 3);
+      j = _mm512_mask_or_epi32(j, hit, _mm512_and_epi32(j, _mm512_set1_epi32(NEIGHMASK)),
+                               _mm512_set1_epi32(which << SBBITS));
+    }
+  }
+  return j;
+}
+
+#endif
 
 /* ---------------------------------------------------------------------- */
 
@@ -90,6 +117,14 @@ void NPairIntel::bin_newton(NeighList *list,
 
   if (aend-astart == 0) return;
 
+  // use the explicitly vectorized code for this build?
+#ifdef LMP_NPAIR_GNU_AVX512
+  constexpr bool AVX512 = std::is_same<flt_t, float>::value &&
+    (sizeof(tagint) == sizeof(int)) && !need_ic && !TRI && !THREE;
+#else
+  constexpr bool AVX512 = false;
+#endif
+
   const int nall = atom->nlocal + atom->nghost;
   int nall_t = nall;
 
@@ -141,6 +176,8 @@ void NPairIntel::bin_newton(NeighList *list,
   }
   const int nthreads = tnum;
   const int maxnbors = buffers->get_max_nbors();
+  const int nbors = THREE ? maxnbors : buffers->list_nbors();
+  int nbors_needed = 0;
   int * _noalias const atombin = buffers->get_atombin();
   const int * _noalias const binpacked = buffers->get_binpacked();
 
@@ -151,6 +188,8 @@ void NPairIntel::bin_newton(NeighList *list,
   const flt_t yprd_half = domain->yprd_half;
   const flt_t zprd_half = domain->zprd_half;
 
+  // the AVX512 code caches all atoms in bin order, the other code the stencil of one bin
+  if (AVX512) buffers->grow_ncache(0, nthreads, nall * 1.1 + 16);
   flt_t * _noalias const ncachex = buffers->get_ncachex();
   flt_t * _noalias const ncachey = buffers->get_ncachey();
   flt_t * _noalias const ncachez = buffers->get_ncachez();
@@ -172,6 +211,12 @@ void NPairIntel::bin_newton(NeighList *list,
 
   const double delta = 0.01 * force->angstrom;
 
+  // no need to look at atom types when all cutoffs are the same
+  bool one_cutoff = true;
+  for (int i = 1; i < ntypes; i++)
+    for (int j = 1; j < ntypes; j++)
+      if (cutneighsq[i * ntypes + j] != cutneighsq[ntypes + 1]) one_cutoff = false;
+
   {
 
 
@@ -192,7 +237,7 @@ void NPairIntel::bin_newton(NeighList *list,
 
     #if defined(_OPENMP)
     #pragma omp parallel LMP_DEFAULT_NONE \
-      shared(overflow, nstencilp, binstart, binend)
+      shared(overflow, nstencilp, binstart, binend, nbors_needed)
     #endif
     {
 
@@ -213,8 +258,8 @@ void NPairIntel::bin_newton(NeighList *list,
         if (imod) e_ito += pack_width - imod;
       }
       #endif
-      const bigint list_size = (bigint)(e_ito + tid * 2 + 2) *
-        (bigint)maxnbors;
+      const bigint list_size = (bigint)e_ito * (bigint)nbors +
+        (bigint)(tid * 3 + 3) * (bigint)maxnbors;
 
       #ifdef LMP_INTEL_3BODY_FAST
       const int pack_offset = maxnbors * pack_width;
@@ -223,7 +268,10 @@ void NPairIntel::bin_newton(NeighList *list,
       const int pack_offset = 0;
       const bigint obound = maxnbors * 3;
       #endif
-      bigint ct = (bigint)(ifrom + tid * 2) * (bigint)maxnbors;
+      const bigint ct_start = (bigint)ifrom * (bigint)nbors +
+        (bigint)(tid * 3) * (bigint)maxnbors;
+      bigint ct = ct_start;
+      bigint ct_wrapped = 0;
       int * _noalias neighptr = intel_list + ct;
       int * _noalias neighptr2;
       if (THREE) neighptr2 = neighptr;
@@ -243,7 +291,7 @@ void NPairIntel::bin_newton(NeighList *list,
       int * _noalias itjtype;
 
       // loop over all atoms in other bins in stencil, store every pair
-      int istart, icount, ncount, oldbin = -9999999;
+      int istart, icount = 0, ncount = 0, oldbin = -9999999;
       #ifdef LMP_INTEL_3BODY_FAST
       int lane, max_chunk;
       if (THREE) {
@@ -251,6 +299,20 @@ void NPairIntel::bin_newton(NeighList *list,
         max_chunk = 0;
       }
       #endif
+      if (AVX512) {
+        #if defined(_OPENMP)
+        #pragma omp for
+        #endif
+        for (int jj = 0; jj < binhead[mbins]; jj++) {
+          const int j = binpacked[jj];
+          ncachex[jj] = x[j].x;
+          ncachey[jj] = x[j].y;
+          ncachez[jj] = x[j].z;
+          ncachejtype[jj] = x[j].w;
+          if (molecular != Atom::ATOMIC) ncachetag[jj] = tag[j];
+        }
+      }
+
       for (int i = ifrom; i < ito; i++) {
         const flt_t xtmp = x[i].x;
         const flt_t ytmp = x[i].y;
@@ -261,12 +323,16 @@ void NPairIntel::bin_newton(NeighList *list,
         const int ioffset = ntypes * itype;
 
         const int ibin = atombin[i];
-        if (ibin != oldbin) {
+        if (!AVX512 && (ibin != oldbin)) {
           oldbin = ibin;
           ncount = 0;
           for (int k = 0; k < nstencilp; k++) {
             const int bstart = binhead[ibin + binstart[k]];
             const int bend = binhead[ibin + binend[k]];
+            if (ncount + bend - bstart > maxnbors * 3) {
+              *overflow = 1;
+              break;
+            }
             #if defined(LMP_SIMD_COMPILER)
 #if defined(USE_OMP_SIMD)
             #pragma omp simd
@@ -301,7 +367,11 @@ void NPairIntel::bin_newton(NeighList *list,
             itjtype = tjtype + istart;
 
             const int bstart = binhead[ibin];
-            const int bend = binhead[ibin + 1];
+            int bend = binhead[ibin + 1];
+            if (istart + bend - bstart > maxnbors * 3) {
+              *overflow = 1;
+              bend = bstart;
+            }
             #if defined(LMP_SIMD_COMPILER)
 #if defined(USE_OMP_SIMD)
             #pragma omp simd
@@ -316,14 +386,75 @@ void NPairIntel::bin_newton(NeighList *list,
               itjtype[icount] = x[j].w;
               icount++;
             }
-            if (icount + istart > obound) *overflow = 1;
-          } else
-            if (ncount > obound) *overflow = 1;
+          }
         }
+
+        int n = 0;
+
+        #ifdef LMP_NPAIR_GNU_AVX512
+        if constexpr (AVX512) {
+          const __m512 xi = _mm512_set1_ps(xtmp);
+          const __m512 yi = _mm512_set1_ps(ytmp);
+          const __m512 zi = _mm512_set1_ps(ztmp);
+          const __m512i vi = _mm512_set1_epi32(i);
+          const __m512i vone = _mm512_set1_epi32(1);
+          __m512 cutsq = _mm512_set1_ps(cutneighsq[ntypes + 1]);
+
+          // range 0 is the bin of atom i for half lists
+          for (int k = FULL ? 0 : -1; k < nstencilp; k++) {
+            int jj = binhead[ibin + ((k < 0) ? 0 : binstart[k])];
+            const int bend = binhead[ibin + ((k < 0) ? 1 : binend[k])];
+            if (n + bend - jj + 16 > obound) {
+              *overflow = 1;
+              break;
+            }
+            for (; jj < bend; jj += 16) {
+              const __m512 xj = _mm512_loadu_ps(ncachex + jj);
+              const __m512 yj = _mm512_loadu_ps(ncachey + jj);
+              const __m512 zj = _mm512_loadu_ps(ncachez + jj);
+              __m512i j = _mm512_loadu_si512(binpacked + jj);
+
+              // Cutoff Check
+              const __m512 delx = _mm512_sub_ps(xi, xj);
+              const __m512 dely = _mm512_sub_ps(yi, yj);
+              const __m512 delz = _mm512_sub_ps(zi, zj);
+              const __m512 rsq = _mm512_fmadd_ps(delz, delz,
+                _mm512_fmadd_ps(dely, dely, _mm512_mul_ps(delx, delx)));
+              // the lanes after the last atom hold no valid atom type
+              const __mmask16 lanes = 0xFFFF >> (16 - MIN(bend - jj, 16));
+              if (!one_cutoff)
+                cutsq = _mm512_mask_i32gather_ps(_mm512_setzero_ps(), lanes,
+                                                 _mm512_loadu_si512(ncachejtype + jj),
+                                                 cutneighsq + ioffset, 4);
+              __mmask16 addme = lanes & _mm512_cmp_ps_mask(rsq, cutsq, _CMP_NGT_UQ);
+
+              if (FULL)
+                addme &= _mm512_cmpneq_epi32_mask(j, vi);
+              else if (k < 0) {
+                // i bin (half) check and ghost check
+                const __mmask16 odd = _mm512_test_epi32_mask(_mm512_add_epi32(vi, j), vone);
+                const __mmask16 half = (_mm512_cmplt_epi32_mask(j, vi) & odd) |
+                  (_mm512_cmpgt_epi32_mask(j, vi) & ~odd);
+                const __mmask16 above = _mm512_cmp_ps_mask(zj, zi, _CMP_GT_OQ) |
+                  (_mm512_cmp_ps_mask(zj, zi, _CMP_EQ_OQ) &
+                   (_mm512_cmp_ps_mask(yj, yi, _CMP_GT_OQ) |
+                    (_mm512_cmp_ps_mask(yj, yi, _CMP_EQ_OQ) &
+                     _mm512_cmp_ps_mask(xj, xi, _CMP_GE_OQ))));
+                const __mmask16 local = _mm512_cmplt_epi32_mask(j, _mm512_set1_epi32(nlocal));
+                addme &= (local & half) | (~local & above);
+              }
+
+              if ((molecular != Atom::ATOMIC) && addme)
+                j = set_special(j, _mm512_loadu_si512(ncachetag + jj),
+                                special + (size_t) i * maxspecial, nspecial + i * 3);
+              n = ip_gnu::append(neighptr, n, addme, j);
+            }
+          }
+        }
+        #endif
 
         // ---------------------- Loop over i bin
 
-        int n = 0;
         if (FULL == 0 && TRI != 1) {
           #if defined(LMP_SIMD_COMPILER)
           #pragma vector aligned
@@ -464,7 +595,7 @@ void NPairIntel::bin_newton(NeighList *list,
           }
         } // for u
 
-        if (molecular != Atom::ATOMIC) {
+        if (!AVX512 && (molecular != Atom::ATOMIC)) {
           if (!THREE) neighptr2 = neighptr;
           int alln = n;
 
@@ -644,7 +775,7 @@ void NPairIntel::bin_newton(NeighList *list,
             if (ct + obound > list_size) {
               if (i < ito - 1) {
                 *overflow = 1;
-                ct = (bigint)(ifrom + tid * 2) * (bigint)maxnbors;
+                ct = ct_start;
               }
             }
           }
@@ -653,15 +784,26 @@ void NPairIntel::bin_newton(NeighList *list,
         {
           ct += n;
           //IP_PRE_edge_align(ct, sizeof(int));
-          neighptr = intel_list + ct;
-          if (THREE) neighptr2 = neighptr;
           if (ct + obound > list_size) {
             if (i < ito - 1) {
-              *overflow = 1;
-              ct = (bigint)(ifrom + tid * 2) * (bigint)maxnbors;
+              // out of space: start over to find out how much is needed
+              if (THREE) *overflow = 1;
+              ct_wrapped += ct - ct_start;
+              ct = ct_start;
             }
           }
+          neighptr = intel_list + ct;
+          if (THREE) neighptr2 = neighptr;
         }
+      }
+
+      if (!THREE && (ito > ifrom)) {
+        const int inum = ito - ifrom;
+        const int nthr_needed = (ct_wrapped + ct - ct_start + inum - 1) / inum;
+        #if defined(_OPENMP)
+        #pragma omp critical
+        #endif
+        if (nthr_needed > nbors_needed) nbors_needed = nthr_needed;
       }
 
       if (*overflow == 1)
@@ -671,6 +813,12 @@ void NPairIntel::bin_newton(NeighList *list,
     } // end omp
   }
 
+  // enlarge the list storage with some extra space and build the list again
+  if ((nbors_needed > nbors) && (*overflow == 0)) {
+    buffers->grow_nbor_list(list, atom->nlocal, nthreads, pack_width,
+                            MIN(nbors_needed + nbors_needed / 5, maxnbors));
+    bin_newton<flt_t,acc_t,offload_noghost,need_ic,FULL,TRI,THREE>(list, buffers, astart, aend);
+  }
 }
 
 /* ---------------------------------------------------------------------- */

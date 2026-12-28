@@ -20,6 +20,12 @@
 
 #include <cmath>
 
+// hand-written AVX-512 kernels for GCC and Clang, see intel_gnu_avx512.h
+#if defined(__GNUC__) && !defined(__INTEL_LLVM_COMPILER) && defined(__AVX512F__) && \
+  defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512BW__)
+#define LMP_INTEL_GNU_AVX512
+#endif
+
 #ifdef __INTEL_LLVM_COMPILER
 #define USE_OMP_SIMD
 #define LMP_SIMD_COMPILER

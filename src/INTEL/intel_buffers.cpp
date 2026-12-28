@@ -31,7 +31,8 @@ IntelBuffers<flt_t, acc_t>::IntelBuffers(class LAMMPS *lmp_in) :
   _torque_flag = 0;
   _neigh_list_ptrs = new IntelNeighListPtrs[_max_list_ptrs];
   _neigh_list_ptrs[0].cnumneigh = nullptr;
-  _list_alloc_atoms = 0;
+  _list_nbors = 0;
+  _list_alloc_size = 0;
   _ntypes = 0;
   _list_local_size = 0;
   _ccachex = nullptr;
@@ -178,9 +179,9 @@ void IntelBuffers<flt_t, acc_t>::_grow_list_local(NeighList *list, const int thr
 template <class flt_t, class acc_t>
 void IntelBuffers<flt_t, acc_t>::free_nbor_list()
 {
-  if (_list_alloc_atoms > 0) {
+  if (_list_alloc_size > 0) {
     lmp->memory->destroy(_list_alloc);
-    _list_alloc_atoms = 0;
+    _list_alloc_size = 0;
   }
 }
 
@@ -193,12 +194,8 @@ void IntelBuffers<flt_t, acc_t>::_grow_nbor_list(NeighList * /*list*/,
                                                  const int pack_width)
 {
   free_nbor_list();
-  _list_alloc_atoms = 1.10 * nlocal;
-  int nt = nthreads;
-
-  bigint list_alloc_size =
-    (bigint)(_list_alloc_atoms + nt * 2 + pack_width - 1) * (bigint)get_max_nbors();
-  _list_alloc = (int *) lmp->memory->smalloc(list_alloc_size * sizeof(int), "_list_alloc");
+  _list_alloc_size = list_size(1.10 * nlocal, nthreads, pack_width);
+  _list_alloc = (int *) lmp->memory->smalloc(_list_alloc_size * sizeof(int), "_list_alloc");
 }
 
 /* ---------------------------------------------------------------------- */
@@ -290,13 +287,14 @@ void IntelBuffers<flt_t, acc_t>::free_ncache()
 
 template <class flt_t, class acc_t>
 void IntelBuffers<flt_t, acc_t>::grow_ncache(const int /*off_flag*/,
-                                             const int nthreads)
+                                             const int nthreads,
+                                             const int natoms)
 {
   const int nsize = get_max_nbors() * 3;
   int esize = MIN(sizeof(int), sizeof(flt_t));
   IP_PRE_get_stride(_ncache_stride, nsize, esize, 0);
   int nt = nthreads;
-  const int vsize = _ncache_stride * nt;
+  const int vsize = MAX(_ncache_stride * nt, natoms);
 
   if (_ncache_alloc) {
     if (vsize > _ncache_alloc || (need_tag() && _ncachetag == nullptr))
@@ -373,7 +371,7 @@ double IntelBuffers<flt_t, acc_t>::memory_usage(const int nthreads)
   const int fstride = get_stride(_buf_local_size);
   tmem += fstride * nthreads * sizeof(vec3_acc_t);
 
-  tmem += (bigint)(_list_alloc_atoms) * (bigint)get_max_nbors() * sizeof(int);
+  tmem += _list_alloc_size * sizeof(int);
   tmem += _ntypes * _ntypes * sizeof(int);
 
   tmem += _buf_local_size + (_n_list_ptrs - 1) * _buf_local_size * 2;

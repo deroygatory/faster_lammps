@@ -22,6 +22,7 @@ PairStyle(eam/intel,PairEAMIntel);
 #define LMP_PAIR_EAM_INTEL_H
 
 #include "fix_intel.h"
+#include "intel_gnu_avx512.h"
 #include "pair_eam.h"
 
 namespace LAMMPS_NS {
@@ -41,6 +42,16 @@ class PairEAMIntel : public PairEAM {
   FixIntel *fix;
   int _onetype, _ccache_stride;
   float *fp_float;
+
+  // data of the hand-written kernels: position and fp of each atom, pairs inside the cutoff
+  float *xfp;
+  int *pair_cache;
+  bigint maxcache;
+  std::vector<bigint> pair_first;    // first pair of each thread
+  std::vector<int> numpair;          // # of pairs of each atom
+  ip_gnu::ThreadChunks chunks;
+
+  void grow_cache(const int inum, const int nfield);
 
   template <class flt_t> int pack_forward_comm(int, int *, double *, flt_t *);
   template <class flt_t> void unpack_forward_comm(int, int, double *, flt_t *);
